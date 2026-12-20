@@ -82,7 +82,8 @@ def make_args(task: str, target: str, *, mode: str = 'normal',
               kind: str = 'merged', quality: str | None = None,
               includes: tuple[str, ...] = (), parts: str = '') -> list[str]:
     """无 tkinter 依赖的参数组装，方便逐项自检。"""
-    commands = {'video': 'download', 'batch': 'download-txt', 'user': 'download-user'}
+    commands = {'video': 'download', 'batch': 'download-txt', 'user': 'download-user',
+                'list': 'download-list'}
     if task not in commands:
         raise ValueError('未知下载任务。')
     if mode not in {'normal', 'easy', 'hard'}:
@@ -94,7 +95,7 @@ def make_args(task: str, target: str, *, mode: str = 'normal',
         '1080phigh', '1080p', '720p', '480p', '360p', 'all',
     }:
         raise ValueError('未知画质。')
-    if any(x not in {'bulletcomm', 'info', 'cover'} for x in includes):
+    if any(x not in {'bulletcomm', 'info', 'cover', 'comments'} for x in includes):
         raise ValueError('未知附加文件类型。')
     result = [commands[task], target]
     if mode == 'easy':
@@ -143,6 +144,7 @@ class BilibiliGUI:
         self.video_var = tk.StringVar()
         self.txt_var = tk.StringVar()
         self.uid_var = tk.StringVar()
+        self.list_var = tk.StringVar()
         self.kind_var = tk.StringVar(value=next(iter(TYPE_LABELS)))
         self.quality_var = tk.StringVar(value=next(iter(QUALITY_LABELS)))
         self.mode_var = tk.StringVar(value='normal')
@@ -150,6 +152,7 @@ class BilibiliGUI:
         self.bullet_var = tk.BooleanVar(value=False)
         self.info_var = tk.BooleanVar(value=False)
         self.cover_var = tk.BooleanVar(value=False)
+        self.comment_var = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(value='准备就绪')
         self.resume_info_var = tk.StringVar(value='')
         self.resume_available = False
@@ -190,7 +193,7 @@ class BilibiliGUI:
         outer = ttk.Frame(self.root, padding=(17, 12))
         outer.pack(fill='both', expand=True)
         ttk.Label(outer, text='B站视频下载器', style='Heading.TLabel').pack(anchor='w')
-        ttk.Label(outer, text='填好视频号或 UID，点「开始下载」；中断后可点「恢复未完成任务」。',
+        ttk.Label(outer, text='输入视频号、UID 或列表链接，点「开始下载」；中断可恢复。',
                   style='Subtle.TLabel').pack(anchor='w', pady=(3, 10))
 
         frame_input = ttk.LabelFrame(outer, text='① 下载什么', style='Main.TLabelframe')
@@ -202,9 +205,11 @@ class BilibiliGUI:
         tab_video = ttk.Frame(self.tabs, padding=(9, 10))
         tab_batch = ttk.Frame(self.tabs, padding=(9, 10))
         tab_user = ttk.Frame(self.tabs, padding=(9, 10))
+        tab_list = ttk.Frame(self.tabs, padding=(9, 10))
         self.tabs.add(tab_video, text='视频号 / 链接')
         self.tabs.add(tab_batch, text='TXT 批量')
         self.tabs.add(tab_user, text='UP 主全部投稿')
+        self.tabs.add(tab_list, text='收藏夹 / 合集')
 
         ttk.Label(tab_video, text='粘贴 BV/AV 号或视频链接。多个视频号可直接一起粘贴：').pack(anchor='w')
         self.video_box = tk.Text(tab_video, height=2, wrap='word', relief='solid', borderwidth=1)
@@ -232,6 +237,15 @@ class BilibiliGUI:
         entry_uid.pack(side='left', fill='x', expand=True, padx=(7, 0))
         self._register(entry_uid)
         ttk.Label(tab_user, text='自动保存到 download-account\\用户昵称[UID]，已有文件会尽量只补缺失项。',
+                  style='Subtle.TLabel').pack(anchor='w', pady=(9, 0))
+
+        row_list = ttk.Frame(tab_list)
+        row_list.pack(fill='x')
+        ttk.Label(row_list, text='列表链接：').pack(side='left')
+        entry_list = ttk.Entry(row_list, textvariable=self.list_var)
+        entry_list.pack(side='left', fill='x', expand=True, padx=(7, 0))
+        self._register(entry_list)
+        ttk.Label(tab_list, text='支持收藏夹、UP 主合集 (season)、视频列表 (series)；单独保存到 download-list。',
                   style='Subtle.TLabel').pack(anchor='w', pady=(9, 0))
 
         frame_options = ttk.LabelFrame(outer, text='② 下载选项', style='Main.TLabelframe')
@@ -268,11 +282,14 @@ class BilibiliGUI:
         ttk.Label(line_extra, text='附加保存：').pack(side='left', padx=(0, 8))
         self.include_checkboxes: list[ttk.Checkbutton] = []
         for label, var in [('弹幕 XML', self.bullet_var), ('视频资料 JSON', self.info_var),
-                           ('封面图片', self.cover_var)]:
+                           ('封面图片', self.cover_var), ('评论数据', self.comment_var)]:
             check = ttk.Checkbutton(line_extra, text=label, variable=var)
             check.pack(side='left', padx=(0, 15))
             self.include_checkboxes.append(check)
             self._register(check)
+
+        ttk.Label(frame_options, text='评论保存为 JSON（仅补齐评论中出现的笔记）；头像、配图、表情均只存 URL，不下载图片。',
+                  style='Subtle.TLabel').pack(anchor='w', pady=(5, 0))
 
         line_parts = ttk.Frame(frame_options)
         line_parts.pack(fill='x', pady=(9, 0))
@@ -307,6 +324,8 @@ class BilibiliGUI:
             side='right', padx=(6, 0))
         ttk.Button(actions, text='打开 UP 主文件夹',
                    command=lambda: self._open_folder('download-account')).pack(side='right')
+        ttk.Button(actions, text='打开列表文件夹',
+                   command=lambda: self._open_folder('download-list')).pack(side='right', padx=(0, 6))
 
         ttk.Label(outer, textvariable=self.resume_info_var,
                   style='Subtle.TLabel').pack(anchor='w', pady=(0, 8))
@@ -346,6 +365,9 @@ class BilibiliGUI:
                    state='disabled' if self.busy else 'normal').pack(side='left', padx=(0, 8))
         ttk.Button(cookie_buttons, text='清除保存的 Cookie',
                    command=self._clear_cookie,
+                   state='disabled' if self.busy else 'normal').pack(side='left', padx=(0, 8))
+        ttk.Button(cookie_buttons, text='验证登录状态',
+                   command=self._verify_cookie,
                    state='disabled' if self.busy else 'normal').pack(side='left')
         ttk.Separator(content).pack(fill='x', pady=(13, 12))
         ttk.Label(content, text='下载依赖（只需安装一次）',
@@ -396,7 +418,7 @@ class BilibiliGUI:
         descriptions = {
             'normal': '常规下载：按下面所选画质、类型和附加内容保存。',
             'easy': '简单模式：默认最高画质的合并视频；文件名无 ID/画质；不保存附加资料。',
-            'hard': '全量归档：所有可用画质 × 三种文件类型 + 弹幕、资料、封面。',
+            'hard': '全量归档：所有画质 × 三种文件类型 + 弹幕、资料、封面、评论。',
         }
         self.mode_help_var.set(descriptions.get(mode, ''))
         for widget in [self.kind_combo, self.quality_combo, *self.include_checkboxes]:
@@ -547,18 +569,28 @@ class BilibiliGUI:
                 target = self.txt_var.get().strip().strip('"')
                 if not target or not Path(target).is_file():
                     raise ValueError('请先选择存在的 TXT 文件。')
-            else:
+            elif selected_tab == 2:
                 task = 'user'
                 target = self.uid_var.get().strip()
                 if not re.fullmatch(r'[0-9]+', target) or int(target) <= 0:
                     raise ValueError('请填写正确的数字 UID。')
+            else:
+                task = 'list'
+                target = self.list_var.get().strip()
+                if not target:
+                    raise ValueError('请粘贴收藏夹 / 合集 / 视频列表的完整链接。')
+                # The backend validates allowed B站 hosts and URL shapes.
+                if not (target.lower().startswith(('http://', 'https://', 'ml', 'www.', 'space.'))
+                        or 'bilibili.com' in target.lower()):
+                    raise ValueError('请填写 B站列表链接，或 ml 开头的收藏夹 ID。')
 
             mode = self.mode_var.get()
             kind = TYPE_LABELS[self.kind_var.get()]
             quality = QUALITY_LABELS[self.quality_var.get()]
             extras = tuple(name for name, enabled in (
                 ('bulletcomm', self.bullet_var.get()),
-                ('info', self.info_var.get()), ('cover', self.cover_var.get())) if enabled)
+                ('info', self.info_var.get()), ('cover', self.cover_var.get()),
+                ('comments', self.comment_var.get())) if enabled)
             # 在创建临时 TXT 之前先验证全部参数。
             checked = make_args(task, target or 'placeholder', mode=mode, kind=kind,
                                 quality=quality, includes=extras, parts=self.parts_var.get())
@@ -566,7 +598,7 @@ class BilibiliGUI:
                 tmp = self._make_temp_ids(ids)
                 checked[1] = str(tmp)
             description = {'video': '单视频下载', 'batch': '批量视频下载',
-                           'user': 'UP 主投稿归档'}[task]
+                           'user': 'UP 主投稿归档', 'list': '收藏夹 / 合集归档'}[task]
             if selected_tab == 0 and len(ids) > 1:
                 description += f'（{len(ids)} 个不重复视频）'
         except (ValueError, KeyError, OSError) as exc:
@@ -616,6 +648,12 @@ class BilibiliGUI:
         if messagebox.askyesno('清除 Cookie', '确定删除本地保存的登录 Cookie 吗？'):
             self._run_command([get_console_python(), '-u', str(BACKEND), 'session',
                                'clear'], action='cookie', description='清除 Cookie')
+
+    def _verify_cookie(self) -> None:
+        if self.busy or not BACKEND.is_file():
+            return
+        self._run_command([get_console_python(), '-u', str(BACKEND), 'session',
+                           'verify'], action='cookie', description='验证 B站账号登录状态')
 
     def _install_ytdlp(self) -> None:
         if not self.busy:

@@ -32,8 +32,13 @@ from typing import Any, Callable, Iterable
 ROOT = Path(__file__).resolve().parent
 DOWNLOAD = ROOT / 'download'
 ACCOUNT_DOWNLOAD = ROOT / 'download-account'
+LIST_DOWNLOAD = ROOT / 'download-list'
 COOKIE_DIR = ROOT / '.bilibili_session'
 COOKIE_FILE = COOKIE_DIR / 'cookies.txt'
+
+# Active only for this process. Keep the user's Cookie file untouched so a
+# subsequent session import/verification can restore account access.
+RUNTIME_ANONYMOUS = False
 TASK_DIR = ROOT / '.bilibili_tasks'
 
 VIDEO_ID_RE = re.compile(r'(?i)(?<![a-zA-Z0-9])(?:BV[0-9a-zA-Z]{10}|av\d+)(?![a-zA-Z0-9])')
@@ -60,7 +65,7 @@ QUALITY_ALL = ['8k', '4k', '2k', '1080p60fps', '1080phigh', '1080p',
                '720p', '480p', '360p']
 QUALITY_CHOICES = ['highest', 'highest-strict', 'lowest', *QUALITY_ALL, 'all']
 TYPE_CHOICES = ['merged', 'video', 'audio', 'all']
-INCLUDE_CHOICES = ['bulletcomm', 'info', 'cover', 'all']
+INCLUDE_CHOICES = ['bulletcomm', 'info', 'cover', 'comments', 'all']
 
 
 class AppError(Exception):
@@ -202,11 +207,38 @@ def extract_ids(text: str) -> list[str]:
     return ids
 
 
+def _normalise_netscape_cookie_times(jar: http.cookiejar.MozillaCookieJar) -> None:
+    """Netscape exports use expiry=0 for browser-session cookies.
+
+    Python's CookieJar interprets that as 1970-01-01 (expired).  Merely
+    passing ignore_expires=True to load is insufficient: add_cookie_header()
+    still excludes those cookies.  Convert *only* expiry=0 to a session cookie;
+    keep actual expiration dates in force.
+    """
+    for cookie in list(jar):
+        if cookie.expires == 0:
+            cookie.expires = None
+            cookie.discard = True
+        elif cookie.is_expired():
+            jar.clear(cookie.domain, cookie.path, cookie.name)
+
+
+def _cookie_names_sent_to_bili_api(jar: http.cookiejar.CookieJar) -> set[str]:
+    """Inspect effective Cookie *names*, never print or log secret values."""
+    request = urllib.request.Request('https://api.bilibili.com/x/web-interface/nav')
+    jar.add_cookie_header(request)
+    header = request.get_header('Cookie') or ''
+    return {part.strip().partition('=')[0]
+            for part in header.split(';') if '=' in part}
+
+
 def get_cookie_jar() -> http.cookiejar.MozillaCookieJar:
     jar = http.cookiejar.MozillaCookieJar(str(COOKIE_FILE))
     if COOKIE_FILE.is_file():
         try:
-            jar.load(ignore_discard=True, ignore_expires=False)
+            # Read session cookies before normalizing their zero expiry value.
+            jar.load(ignore_discard=True, ignore_expires=True)
+            _normalise_netscape_cookie_times(jar)
         except Exception as exc:
             raise AppError(f'已保存的 cookies.txt 无法读取：{exc}') from exc
     return jar
@@ -227,11 +259,13 @@ def session_set(source: str) -> None:
         jar.load(ignore_discard=True, ignore_expires=True)
     except Exception as exc:
         raise AppError(f'不是有效的 Netscape cookies.txt：{exc}') from exc
+    _normalise_netscape_cookie_times(jar)
     cookies = list(jar)
     if not cookies:
-        raise AppError('Cookie 文件没有可解析的 Cookie。')
+        raise AppError('Cookie 文件没有可使用的 Cookie（文件可能已过期）。')
     if not any('bilibili.com' in c.domain.lower() for c in cookies):
         raise AppError('Cookie 文件里没有 bilibili.com 域名的数据。')
+    names = _cookie_names_sent_to_bili_api(jar)
     COOKIE_DIR.mkdir(exist_ok=True)
     # Keep a dedicated Netscape jar. Do not echo any authentication secrets.
     jar.save(str(COOKIE_FILE), ignore_discard=True, ignore_expires=True)
@@ -240,6 +274,11 @@ def session_set(source: str) -> None:
     except OSError:
         pass
     say(f'已导入 {len(cookies)} 条 Cookie。已保存在脚本旁的私有目录中。')
+    if 'SESSDATA' not in names:
+        say('【提醒】没有可发送给 B站 API 的 SESSDATA；评论接口可能返回 -101。'
+            '请确认在已登录的 B站页面导出当前站点全部 Cookie。')
+    else:
+        say('登录凭证检查：SESSDATA 可以随 API 请求发送（尚未验证服务端登录状态）。')
     say('请勿公开或上传 .bilibili_session 文件夹。')
 
 
@@ -249,9 +288,73 @@ def session_status() -> None:
         return
     jar = get_cookie_jar()
     cookies = list(jar)
-    sess = [c for c in cookies if c.name == 'SESSDATA' and 'bilibili' in c.domain]
-    say(f'已导入 Cookie：{len(cookies)} 条；有效 SESSDATA：{"有" if sess else "没有或已过期"}。')
-    say('注意：本地存在 Cookie 不代表网站一定仍承认登录状态。')
+    names = _cookie_names_sent_to_bili_api(jar)
+    say(f'已导入 Cookie：{len(cookies)} 条；API 请求会携带 SESSDATA：'
+        f'{"是" if "SESSDATA" in names else "否"}。')
+    say('本地检测不代表服务器已确认登录；可运行 session verify 验证。')
+
+
+def session_verify() -> None:
+    """Verify login with Bilibili's own nav API; never disclose credentials."""
+    jar = get_cookie_jar()
+    if 'SESSDATA' not in _cookie_names_sent_to_bili_api(jar):
+        raise AppError('未检测到可发送给 B站 API 的 SESSDATA。'
+                       '请从已登录 B站的浏览器重新导出 Netscape Cookie。')
+    try:
+        data = BiliHttp().api('/x/web-interface/nav', {})
+    except AppError as exc:
+        if 'code=-101' in str(exc):
+            raise AppError('B站未承认当前登录状态（-101）。'
+                           '请确认 Cookie 属于已登录的小号，必要时重新导出。') from exc
+        raise
+    if not isinstance(data, dict) or not data.get('isLogin'):
+        raise AppError('B站返回未登录状态。请重新导出已登录账号的 Cookie。')
+    say('验证成功：B站 API 已确认当前 Cookie 处于登录状态。')
+
+
+def _use_anonymous_download(reason: str) -> None:
+    """Discard expired credentials for *this run*, not from disk."""
+    global RUNTIME_ANONYMOUS
+    if RUNTIME_ANONYMOUS:
+        return
+    RUNTIME_ANONYMOUS = True
+    say(f'【登录状态已失效】{reason}')
+    say('【自动切换】本次任务后续请求不再携带 Cookie；改用匿名模式下载公开视频。')
+    say('  已保存的 Cookie 文件未删除；评论区、会员内容等需要登录的项目须重新导入有效 Cookie。')
+
+
+def prepare_download_login() -> None:
+    """Check once at task launch; distinguish expired login from network faults.
+
+    A valid Cookie is kept. Only a missing SESSDATA or an explicit response
+    declaring the login invalid switches video requests to anonymous mode.
+    """
+    if not COOKIE_FILE.is_file() or RUNTIME_ANONYMOUS:
+        return
+    try:
+        names = _cookie_names_sent_to_bili_api(get_cookie_jar())
+    except (AppError, OSError) as exc:
+        _use_anonymous_download(f'本地 Cookie 无法使用：{exc}')
+        return
+    if 'SESSDATA' not in names:
+        _use_anonymous_download('当前 Cookie 已没有有效的 SESSDATA 登录凭据。')
+        return
+    try:
+        data = BiliHttp().api('/x/web-interface/nav', {})
+    except RateLimited:
+        raise
+    except AppError as exc:
+        if re.search(r'(?<!\d)(?:code\s*=\s*)-101(?!\d)', str(exc)):
+            _use_anonymous_download('B站 API 返回 -101：账号未登录。')
+        else:
+            say(f'【登录验证未完成】{exc}；暂时保留 Cookie，不将网络故障误判为过期。')
+        return
+    if isinstance(data, dict) and data.get('isLogin') is False:
+        _use_anonymous_download('B站账号接口确认当前登录状态已失效。')
+    elif isinstance(data, dict) and data.get('isLogin') is True:
+        say('登录状态检查：Cookie 有效，继续使用登录账号下载。')
+    else:
+        say('【登录验证未完成】B站账号接口没有返回明确登录状态；暂时保留 Cookie。')
 
 
 def session_clear() -> None:
@@ -264,10 +367,19 @@ def session_clear() -> None:
 
 class BiliHttp:
     def __init__(self) -> None:
-        self.opener = urllib.request.build_opener(
-            urllib.request.HTTPCookieProcessor(get_cookie_jar()))
+        self._anonymous = RUNTIME_ANONYMOUS
+        self.opener = self._new_opener()
+
+    @staticmethod
+    def _new_opener():
+        # Even cookies other than SESSDATA must not accompany anonymous requests.
+        jar = http.cookiejar.CookieJar() if RUNTIME_ANONYMOUS else get_cookie_jar()
+        return urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
 
     def get(self, url: str, *, referer: str | None = None) -> tuple[bytes, str]:
+        if self._anonymous != RUNTIME_ANONYMOUS:
+            self.opener = self._new_opener()
+            self._anonymous = RUNTIME_ANONYMOUS
         def operation() -> tuple[bytes, str]:
             check_rate_limit()
             sleep_request()
@@ -301,6 +413,8 @@ class BiliHttp:
         code = result.get('code')
         if code != 0:
             message = result.get('message') or result.get('msg') or '未知错误'
+            if code == -101 and COOKIE_FILE.is_file() and not RUNTIME_ANONYMOUS:
+                _use_anonymous_download('B站 API 返回 -101：登录凭据已失效。')
             if code in (-352, -401, -412, 429, 412):
                 trip_rate_limit(f'B站 API code={code}：{message}')
                 raise RateLimited(f'B站 API code={code}：{message}')
@@ -389,7 +503,7 @@ def new_ydl(extra: dict[str, Any] | None = None):
         'merge_output_format': 'mp4/mkv',
         'concurrent_fragment_downloads': 1,
     }
-    if COOKIE_FILE.is_file():
+    if COOKIE_FILE.is_file() and not RUNTIME_ANONYMOUS:
         options['cookiefile'] = str(COOKIE_FILE)
     if extra:
         options.update(extra)
@@ -431,6 +545,223 @@ def list_user_videos(uid: str) -> list[str]:
         return videos
     return run_retry(operation, '获取 UP 主投稿列表')
 
+
+
+@dataclass(frozen=True)
+class PlaylistRef:
+    """One Bilibili folder, UGC collection (season), or video series."""
+    kind: str
+    list_id: str
+    mid: str | None = None
+
+    @property
+    def key(self) -> str:
+        return f'{self.kind}-{self.mid + "-" if self.mid else ""}{self.list_id}'
+
+    @property
+    def canonical_url(self) -> str:
+        if self.kind == 'favorite':
+            return f'https://www.bilibili.com/medialist/detail/ml{self.list_id}'
+        return (f'https://space.bilibili.com/{self.mid}/lists/{self.list_id}'
+                f'?type={"series" if self.kind == "series" else "season"}')
+
+
+def parse_playlist_ref(raw: str) -> PlaylistRef:
+    """Normalize both old and new Bilibili list page URLs.
+
+    Ambiguous URLs (lacking a list ID or an explicit type) are rejected so we
+    never silently fall back to the entire uploader's uploads.
+    """
+    value = raw.strip().strip('"\'')
+    if re.fullmatch(r'(?i)ml\d+', value):
+        return PlaylistRef('favorite', str(int(value[2:])))
+    if value.startswith('//'):
+        value = 'https:' + value
+    if not re.match(r'(?i)^https?://', value):
+        value = 'https://' + value
+    url = urllib.parse.urlsplit(value)
+    host = (url.hostname or '').lower()
+    if host not in {'bilibili.com', 'www.bilibili.com', 'space.bilibili.com'}:
+        raise AppError('只支持 bilibili.com 的收藏夹 / 合集 / 视频列表链接。')
+    path = url.path.rstrip('/')
+    query = urllib.parse.parse_qs(url.query)
+    def one(name: str) -> str:
+        return (query.get(name) or [''])[0]
+    def natural(value: str, label: str) -> str:
+        if not value.isdecimal() or int(value) <= 0:
+            raise AppError(f'{label} 必须是正整数。')
+        return str(int(value))
+
+    fav = re.fullmatch(r'/medialist/detail/ml(\d+)', path, flags=re.I)
+    if fav:
+        return PlaylistRef('favorite', natural(fav.group(1), '收藏夹ID'))
+    old_fav = re.fullmatch(r'/(\d+)/favlist', path) if host == 'space.bilibili.com' else None
+    if old_fav and one('fid'):
+        return PlaylistRef('favorite', natural(one('fid'), '收藏夹ID'))
+    uid_list = re.fullmatch(r'/(\d+)/lists/(\d+)', path) if host == 'space.bilibili.com' else None
+    if uid_list:
+        mid, sid = uid_list.groups()
+        kind = one('type').lower()
+        if kind not in {'season', 'series'}:
+            # New-style /lists/ URLs sometimes omit type. Use API detection.
+            kind = 'auto'
+        return PlaylistRef(kind, natural(sid, '列表ID'), natural(mid, 'UID'))
+    old_list = re.fullmatch(r'/(\d+)/channel/(seriesdetail|collectiondetail)', path) if host == 'space.bilibili.com' else None
+    if old_list:
+        mid, mode = old_list.groups()
+        return PlaylistRef('series' if mode == 'seriesdetail' else 'season',
+                           natural(one('sid'), '列表ID'), natural(mid, 'UID'))
+    player_list = re.fullmatch(r'/list/(\d+)', path) if host in {'www.bilibili.com', 'bilibili.com'} else None
+    if player_list:
+        kind = one('type').lower()
+        if kind not in {'season', 'series'}:
+            kind = 'auto'
+        return PlaylistRef(kind, natural(one('sid'), '列表ID'),
+                           natural(player_list.group(1), 'UID'))
+    raise AppError('无法识别列表链接。请复制收藏夹详情页，或 /lists/ID、/list/UID?sid=ID 的完整链接。')
+
+
+def _playlist_page(http: BiliHttp, ref: PlaylistRef, page: int) -> dict[str, Any]:
+    if ref.kind == 'favorite':
+        result = http.api('/x/v3/fav/resource/list',
+                          {'media_id': ref.list_id, 'pn': page, 'ps': 20,
+                           'platform': 'web'})
+    elif ref.kind == 'season':
+        result = http.api('/x/polymer/web-space/seasons_archives_list',
+                          {'mid': ref.mid, 'season_id': ref.list_id,
+                           'page_num': page, 'page_size': 30})
+    else:
+        result = http.api('/x/series/archives',
+                          {'mid': ref.mid, 'series_id': ref.list_id,
+                           'pn': page, 'ps': 30})
+    if not isinstance(result, dict):
+        raise AppError(f'第 {page} 页没有返回有效的列表信息。')
+    return result
+
+
+def _video_token_in_list(entry: dict[str, Any], kind: str) -> str | None:
+    if kind == 'favorite' and entry.get('type') not in (None, 2, '2'):
+        return None  # audio / embedded playlists are not individual videos
+    bvid = str(entry.get('bvid') or '')
+    if BV_RE.fullmatch(bvid):
+        return normalize_id(bvid)
+    aid = entry.get('aid') or entry.get('id')
+    if str(aid or '').isdecimal() and int(aid) > 0:
+        return 'av' + str(int(aid))
+    return None
+
+
+def _read_playlist_kind(http: BiliHttp, ref: PlaylistRef) -> tuple[PlaylistRef, dict[str, Any]]:
+    if ref.kind != 'auto':
+        return ref, _playlist_page(http, ref, 1)
+    failures: list[str] = []
+    for kind in ('season', 'series'):
+        variant = PlaylistRef(kind, ref.list_id, ref.mid)
+        try:
+            data = _playlist_page(http, variant, 1)
+            if isinstance(data.get('archives'), list):
+                return variant, data
+            failures.append(f'{kind}: 列表响应未含视频数组')
+        except RateLimited:
+            raise
+        except AppError as exc:
+            failures.append(f'{kind}: {str(exc)[:110]}')
+    raise AppError('未能识别此列表是合集还是视频列表，请使用带 type=season 或 type=series 的链接。'
+                   + '；'.join(failures))
+
+
+def list_playlist_videos(http: BiliHttp, ref: PlaylistRef) -> tuple[PlaylistRef, str, list[str], list[dict[str, Any]]]:
+    """Enumerate a stable, ordered list with Bilibili's paginated endpoints."""
+    ref, first = _read_playlist_kind(http, ref)
+    ids: list[str] = []
+    skipped: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    title = ''
+    count = 0
+    for page in range(1, 501):
+        data = first if page == 1 else _playlist_page(http, ref, page)
+        if ref.kind == 'favorite':
+            info = data.get('info') or {}
+            if isinstance(info, dict) and not title:
+                title = str(info.get('title') or '')
+            entries = data.get('medias') or []
+            limit = 20
+            has_more = data.get('has_more')
+        else:
+            meta = data.get('meta') or {}
+            if isinstance(meta, dict) and not title:
+                title = str(meta.get('name') or '')
+            entries = data.get('archives') or []
+            limit = 30
+            has_more = None
+        if not isinstance(entries, list):
+            raise AppError(f'第 {page} 页的视频列表结构异常。')
+        for entry in entries:
+            count += 1
+            if not isinstance(entry, dict):
+                skipped.append({'page': page, 'reason': '条目格式异常'})
+                continue
+            token = _video_token_in_list(entry, ref.kind)
+            if not token:
+                skipped.append({'page': page, 'type': entry.get('type'),
+                                'title': str(entry.get('title') or '')[:150],
+                                'reason': '非视频条目或缺少 AV/BV ID'})
+            elif token.lower() not in seen:
+                seen.add(token.lower())
+                ids.append(token)
+        say(f'  列表第 {page} 页：读取 {len(entries)} 项，累计 {len(ids)} 个视频……')
+        if ref.kind == 'favorite':
+            if has_more is False:
+                break
+            if has_more is True:
+                if not entries:
+                    raise AppError('收藏夹接口声称还有下一页，但返回空列表，已停止以免漏项。')
+                continue
+        page_info = data.get('page') or {}
+        total = page_info.get('total') if isinstance(page_info, dict) else None
+        if total is not None and str(total).isdecimal() and int(total) <= page * limit:
+            break
+        if len(entries) < limit:
+            break
+        if not entries:
+            break
+    else:
+        raise AppError('列表超过 500 页，已中止枚举，防止无界请求。')
+    if ref.kind == 'series' and not title:
+        try:
+            meta_data = http.api('/x/series/series', {'series_id': ref.list_id})
+            if isinstance(meta_data, dict):
+                title = str((meta_data.get('meta') or {}).get('name') or '')
+        except RateLimited:
+            raise
+        except AppError as exc:
+            say(f'  读取视频列表标题失败，使用默认名称：{exc}')
+    title = clean_name(title or {'favorite': '收藏夹', 'season': '合集', 'series': '视频列表'}[ref.kind])
+    say(f'列表枚举完成：共 {count} 项、{len(ids)} 个不重复视频、{len(skipped)} 个无法作为视频下载的条目。')
+    return ref, title, ids, skipped
+
+
+def playlist_folder(ref: PlaylistRef, title: str) -> Path:
+    LIST_DOWNLOAD.mkdir(parents=True, exist_ok=True)
+    suffix = f'[{ref.key}]'
+    for candidate in LIST_DOWNLOAD.iterdir():
+        if candidate.is_dir() and candidate.name.endswith(suffix):
+            return candidate
+    folder = LIST_DOWNLOAD / f'{clean_name(title, 80)}{suffix}'
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def save_playlist_manifest(folder: Path, ref: PlaylistRef, title: str,
+                           ids: list[str], skipped: list[dict[str, Any]]) -> None:
+    json_atomic(folder / '列表清单.json', {
+        'title': title, 'kind': ref.kind, 'id': ref.list_id,
+        'uploader_id': ref.mid, 'url': ref.canonical_url,
+        'updated_at': dt.datetime.now().astimezone().isoformat(),
+        'video_count': len(ids), 'videos': [
+            {'index': i, 'video_id': video} for i, video in enumerate(ids, 1)],
+        'unlisted_items': skipped,
+    })
 
 def parse_parts(meta: dict[str, Any]) -> list[Part]:
     results = []
@@ -1103,7 +1434,7 @@ def get_includes(args: argparse.Namespace) -> set[str]:
     if args.easymode:
         return set()
     if 'all' in (args.include or []):
-        return {'bulletcomm', 'info', 'cover'}
+        return {'bulletcomm', 'info', 'cover', 'comments'}
     return set(args.include or [])
 
 
@@ -1142,7 +1473,7 @@ def check_highest_strict(info: dict[str, Any], meta: dict[str, Any],
 
 
 def task_options(args: argparse.Namespace) -> dict[str, Any]:
-    return {key: getattr(args, key) for key in
+    return {key: getattr(args, key, None) for key in
             ('type', 'quality', 'include', 'easymode', 'hardmode', 'parts')}
 
 
@@ -1203,7 +1534,7 @@ class TaskState:
                     or not 0 <= doc['cursor'] <= len(doc['ids'])
                     or not re.fullmatch(r'[0-9a-f]{20}', doc.get('id', ''))
                     or path.name != doc['id'] + '.json'
-                    or doc.get('command') not in {'download', 'download-txt', 'download-user'}):
+                    or doc.get('command') not in {'download', 'download-txt', 'download-user', 'download-list'}):
                 return None
             rel = Path(doc.get('folder') or '')
             if rel.is_absolute() or not str((ROOT / rel).resolve()).startswith(str(ROOT.resolve()) + os.sep):
@@ -1304,6 +1635,7 @@ def execute_task(task: TaskState) -> int:
             try:
                 runner.run_video(token, folder, index,
                                  account_mode=(args.command == 'download-user'
+                                               or args.command == 'download-list'
                                                or (task.resumed and n == start_at)),
                                  item_no=n + 1, checkpoint=task)
             except RateLimited:
@@ -1341,6 +1673,598 @@ def execute_task(task: TaskState) -> int:
         return 1
 
 
+# ------------------ 视频评论 JSON 归档（无需 HTML 或头像文件） ------------------
+# 一级评论使用 WBI 游标；楼中楼使用页码。每页追加 JSONL，进度原子保存。
+# 取得完整评论后才替换正式 JSON，保留旧数据并根据 rpid 增量合并。
+
+WBI_MIXIN_INDEX = (
+    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+    27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+    37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
+    22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44,
+    52)
+
+
+def comment_rpid(reply: dict[str, Any]) -> str:
+    return str(reply.get('rpid_str') or reply.get('rpid') or '').strip()
+
+
+def _comment_strid(value: Any) -> str:
+    if value in (None, ''):
+        return '0'
+    return str(value)
+
+
+CHINA_TZ = dt.timezone(dt.timedelta(hours=8))
+
+
+def _china_time(timestamp: Any) -> str | None:
+    """将接口时间转换为北京时间字符串；避免同一时间存储两份。"""
+    try:
+        return dt.datetime.fromtimestamp(int(timestamp), CHINA_TZ).strftime('%Y-%m-%d %H:%M:%S')
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+
+
+def _asset_url(value: Any) -> str:
+    if not isinstance(value, str) or not value:
+        return ''
+    if value.startswith('//'):
+        return 'https:' + value
+    return value
+
+
+def _comment_video_links(content: dict[str, Any]) -> list[dict[str, str]]:
+    """只保存正文内真正的视频链接；保留原文占位词和网站给出的标题。"""
+    jump = content.get('jump_url')
+    if not isinstance(jump, dict):
+        return []
+    links: list[dict[str, str]] = []
+    for placeholder, info in jump.items():
+        if not isinstance(info, dict):
+            continue
+        values = [str(placeholder)]
+        for key in ('appUrlSchema', 'jump_url', 'url', 'link', 'pc_url'):
+            val = info.get(key)
+            if isinstance(val, str):
+                values.append(val)
+        descriptor = ' '.join(values)
+        # 其他视频分享会出现 BV、av、bilibili://video/... 等标识。
+        video_id_match = VIDEO_ID_RE.search(descriptor)
+        video_id = video_id_match.group(0) if video_id_match else ''
+        if not video_id:
+            aid_match = re.search(r'(?:bilibili://video/|/video/)(\d{1,20})(?!\d)', descriptor, re.I)
+            if aid_match:
+                video_id = 'av' + aid_match.group(1)
+        if not video_id and not re.search(r'(?:bilibili://video/|bilibili\.com/video/)', descriptor, re.I):
+            continue  # 跳转到专栏、商店、活动、笔记等不属于视频链接。
+        result = {
+            'text': str(placeholder),
+            'title': str(info.get('title') or placeholder),
+        }
+        if video_id:
+            if video_id[:2].lower() == 'bv':
+                video_id = 'BV' + video_id[2:]
+            else:
+                video_id = 'av' + video_id[2:]
+            result['video_id'] = video_id
+            result['url'] = f'https://www.bilibili.com/video/{video_id}'
+        else:
+            original_url = next((u for u in values[1:] if u.startswith(('http://','https://'))), '')
+            if original_url:
+                result['url'] = original_url
+        links.append(result)
+    return links
+
+
+def normalize_comment(raw: dict[str, Any], *, kind: str) -> dict[str, Any]:
+    member = raw.get('member') if isinstance(raw.get('member'), dict) else {}
+    content = raw.get('content') if isinstance(raw.get('content'), dict) else {}
+    levels = member.get('level_info') if isinstance(member.get('level_info'), dict) else {}
+    location = raw.get('reply_control') if isinstance(raw.get('reply_control'), dict) else {}
+    raw_level = levels.get('current_level')
+    try:
+        level = int(raw_level) if raw_level is not None else None
+    except (ValueError, TypeError):
+        level = None
+    pics = content.get('pictures') if isinstance(content.get('pictures'), list) else []
+    images = list(dict.fromkeys(u for picture in pics if isinstance(picture, dict)
+                               if (u := _asset_url(picture.get('img_src') or picture.get('url') or picture.get('src')))))
+    emotes = content.get('emote') if isinstance(content.get('emote'), dict) else {}
+    emote_urls = {str(label): u for label, item in emotes.items()
+                  if isinstance(item, dict) if (u := _asset_url(item.get('url')))}
+    people = content.get('members') if isinstance(content.get('members'), list) else []
+    mentions = []
+    for item in people:
+        if not isinstance(item, dict):
+            continue
+        mid = item.get('mid') or item.get('uid')
+        name = item.get('uname') or item.get('name')
+        if mid not in (None, '') and name:
+            data = {'uid': str(mid), 'name': str(name)}
+            if data not in mentions:
+                mentions.append(data)
+    ip = location.get('location')
+    if isinstance(ip, str):
+        ip = ip.removeprefix('IP属地：').strip() or None
+    else:
+        ip = None
+    return {
+        'rpid': comment_rpid(raw),
+        'type': kind,
+        'root': _comment_strid(raw.get('root_str') or raw.get('root')),
+        'parent': _comment_strid(raw.get('parent_str') or raw.get('parent')),
+        'uid': _comment_strid(raw.get('mid_str') or raw.get('mid') or member.get('mid')),
+        'name': member.get('uname') or '',
+        'avatar': _asset_url(member.get('avatar')),
+        'level': level,
+        'time': _china_time(raw.get('ctime')),
+        'ip': ip,
+        'body': content.get('message') or '',
+        'mentions': mentions,
+        'emotes': emote_urls,
+        'images': images,
+        'links': _comment_video_links(content),
+        'note_cvids': _comment_note_cvids(raw),
+        'likes': int(raw.get('like') or 0),
+    }
+
+def _comment_paths(folder: Path, meta: dict[str, Any]) -> tuple[Path, Path, Path]:
+    bvid = str(meta['bvid'])
+    tail = '_comments.json'
+    prior = next((p for p in folder.iterdir() if p.is_file() and
+                  p.name.lower().endswith(f'[{bvid.lower()}]{tail}'.lower())), None)
+    dest = prior or folder / (clean_name(meta.get('title'), 95) + f'[{bvid}]' + tail)
+    progress_dir = folder / '.bilibili_comment_progress'
+    prefix = f'{bvid}_comments'
+    return (dest, progress_dir / (prefix + '.state.json'),
+            progress_dir / (prefix + '.pages.jsonl'))
+
+
+def _append_comment_page(path: Path, phase: str, rows: list[dict[str, Any]],
+                         *, pinned_ids: set[str] | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {'phase': phase, 'pinned': sorted(pinned_ids or []), 'replies': rows}
+    with path.open('a', encoding='utf-8', newline='\n') as handle:
+        handle.write(json.dumps(record, ensure_ascii=False, separators=(',', ':')) + '\n')
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _read_comment_pages(path: Path, expected: int) -> list[dict[str, Any]]:
+    if expected == 0:
+        return []
+    if not path.is_file():
+        raise AppError('评论进度记录缺少分页数据；为避免遗漏，请手动备份并删除评论进度文件后重试。')
+    records: list[dict[str, Any]] = []
+    with path.open('r', encoding='utf-8') as file:
+        for i in range(expected):
+            line = file.readline()
+            try:
+                row = json.loads(line)
+                if not isinstance(row.get('replies'), list) or row.get('phase') not in ('main', 'nested'):
+                    raise ValueError('invalid page')
+                records.append(row)
+            except (ValueError, TypeError) as exc:
+                raise AppError(f'评论进度文件第 {i+1} 页缺失或损坏；保留原文件，未继续抓取。') from exc
+    return records
+
+
+def _comment_wbi_key(http: BiliHttp) -> str:
+    nav = http.api('/x/web-interface/nav', {})
+    img = nav.get('wbi_img') if isinstance(nav, dict) else None
+    if not isinstance(img, dict):
+        raise AppError('导航接口没有提供 WBI 签名所需数据。')
+    keys = ''.join(Path(urllib.parse.urlparse(str(img.get(k) or '')).path).stem
+                   for k in ('img_url', 'sub_url'))
+    if len(keys) < 64:
+        raise AppError('B站 WBI 签名密钥格式不正确。')
+    return ''.join(keys[i] for i in WBI_MIXIN_INDEX)[:32]
+
+
+def _comment_main_page(http: BiliHttp, oid: str, offset: str,
+                       signer: dict[str, Any]) -> dict[str, Any]:
+    # WBI 签名必须以最终参数为准，签名后不再修改这些参数。
+    if not signer.get('key') or time.time() - signer.get('time', 0) > 3600:
+        signer['key'] = _comment_wbi_key(http)
+        signer['time'] = time.time()
+    params: dict[str, Any] = {
+        'oid': oid, 'type': 1, 'mode': 2,
+        'pagination_str': json.dumps({'offset': offset}, ensure_ascii=False, separators=(',', ':')),
+        'web_location': 1315875,
+    }
+    params['wts'] = int(time.time())
+    # B站 WBI 对 !'()* 等字符会先过滤再计算 MD5。
+    clean = {key: re.sub(r"[!'()*]", '', str(value)) for key, value in params.items()}
+    query = urllib.parse.urlencode(sorted(clean.items()))
+    params['w_rid'] = hashlib.md5((query + signer['key']).encode('utf-8')).hexdigest()
+    try:
+        data = http.api('/x/v2/reply/wbi/main', params)
+    except AppError as exc:
+        # -403 也可能是过期签名；仅重取密钥后重试一次。
+        if 'code=-403' not in str(exc):
+            raise
+        signer.clear()
+        return _comment_main_page_refresh(http, oid, offset, signer)
+    if not isinstance(data, dict) or not isinstance(data.get('cursor'), dict):
+        raise AppError('评论主列表返回结构异常（缺少 cursor），不把它当成已抓全。')
+    return data
+
+
+def _comment_main_page_refresh(http: BiliHttp, oid: str, offset: str,
+                               signer: dict[str, Any]) -> dict[str, Any]:
+    signer['key'] = _comment_wbi_key(http)
+    signer['time'] = time.time()
+    params: dict[str, Any] = {
+        'oid': oid, 'type': 1, 'mode': 2,
+        'pagination_str': json.dumps({'offset': offset}, ensure_ascii=False, separators=(',', ':')),
+        'web_location': 1315875, 'wts': int(time.time()),
+    }
+    clean = {key: re.sub(r"[!'()*]", '', str(value)) for key, value in params.items()}
+    params['w_rid'] = hashlib.md5(
+        (urllib.parse.urlencode(sorted(clean.items())) + signer['key']).encode()).hexdigest()
+    result = http.api('/x/v2/reply/wbi/main', params)
+    if not isinstance(result, dict) or not isinstance(result.get('cursor'), dict):
+        raise AppError('评论主列表返回结构异常（重试签名后仍缺少 cursor）。')
+    return result
+
+
+def _comment_child_page(http: BiliHttp, oid: str, root: str, pn: int) -> dict[str, Any]:
+    data = http.api('/x/v2/reply/reply', {'type': 1, 'oid': oid, 'root': root,
+                                          'pn': pn, 'ps': 20})
+    if not isinstance(data, dict):
+        raise AppError('楼中楼接口返回结构异常。')
+    return data
+
+
+def _comment_note_cvids(raw: dict[str, Any]) -> list[str]:
+    """仅识别评论本身显式嵌入/关联的视频笔记 ID。
+
+    不通过整个视频笔记列表查找，不把普通评论文本中的 cv 链接当作笔记卡片。
+    仅把识别出的 cvid 带入归档，不保存原始接口冗余字段。
+    """
+    content = raw.get('content') if isinstance(raw.get('content'), dict) else {}
+    refs: set[str] = set()
+
+    def add_id(value: Any) -> None:
+        if isinstance(value, bool):
+            return
+        val = str(value).strip()
+        if val.isdigit() and int(val) >= 1000:
+            refs.add(str(int(val)))
+
+    def scan_tagged(node: Any, depth: int = 0) -> None:
+        if depth > 8:
+            return
+        if isinstance(node, dict):
+            for key, value in node.items():
+                key_lower = str(key).lower()
+                if key_lower in ('cvid', 'note_cvid', 'note_cvid_str'):
+                    add_id(value)
+                elif key_lower in ('note', 'rich_text_note', 'note_info'):
+                    if isinstance(value, (dict, list)):
+                        scan_tagged(value, depth + 1)
+                elif isinstance(value, (dict, list)):
+                    scan_tagged(value, depth + 1)
+        elif isinstance(node, list):
+            for value in node:
+                scan_tagged(value, depth + 1)
+
+    # 显式笔记字段，即使接口新增嵌套层次也保留识别能力。
+    for key in ('note_cvid', 'cvid', 'note_info', 'rich_text_note', 'note'):
+        value = raw.get(key)
+        if key in ('note_cvid', 'cvid'):
+            add_id(value)
+        elif isinstance(value, (dict, list)):
+            scan_tagged(value)
+    for key in ('note_cvid', 'cvid', 'note_info', 'rich_text_note', 'note'):
+        value = content.get(key)
+        if key in ('note_cvid', 'cvid'):
+            add_id(value)
+        elif isinstance(value, (dict, list)):
+            scan_tagged(value)
+
+    # 可点击的评论区笔记卡片：其链接明确标记为「笔记」时才解析 cv。
+    # 普通正文中的 cv 链接、普通专栏分享不算评论嵌入的视频笔记。
+    def has_note_marker(node: Any) -> bool:
+        if not isinstance(node, dict):
+            return False
+        for key in ('title', 'text_content', 'type_name', 'appName', 'name'):
+            v = node.get(key)
+            if isinstance(v, str) and ('笔记' in v or 'video note' in v.lower()):
+                return True
+        return False
+
+    sources = [raw.get('card_label'), content.get('jump_url'), raw.get('note_card')]
+    for obj in sources:
+        if isinstance(obj, dict):
+            candidates = (list(obj.items()) if obj is content.get('jump_url')
+                          else [('', obj)])
+            for label, item in candidates:
+                if not isinstance(item, dict) or not ('笔记' in str(label) or has_note_marker(item)):
+                    continue
+                scan_tagged(item)
+                for key in ('jump_url', 'appUrlSchema', 'url', 'link'):
+                    link = item.get(key)
+                    if isinstance(link, str):
+                        for match in re.findall(r'(?<![\w])cv(\d{3,})', link, re.I):
+                            add_id(match)
+    return sorted(refs, key=int)
+
+
+def _normalize_note(cvid: str, detail: dict[str, Any]) -> dict[str, Any]:
+    """笔记正文只存一份富文本；图片和视频时间标记由 Reader 从 content 读取。"""
+    value = detail.get('content')
+    if isinstance(value, str):
+        try:
+            rich_content = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise AppError(f'视频笔记 cv{cvid} 正文不是有效的富文本 JSON，已保留断点。') from exc
+    elif isinstance(value, (list, dict)):
+        rich_content = value
+    else:
+        raise AppError(f'视频笔记 cv{cvid} 缺少富文本正文，已保留断点。')
+    return {
+        'cvid': cvid,
+        'title': detail.get('title') or '',
+        'content': rich_content,
+    }
+
+
+def _collect_comment_notes(http: BiliHttp, oid: str, cvids: set[str],
+                           progress_path: Path, checkpoint: TaskState | None = None,
+                           existing: dict[str, dict[str, Any]] | None = None
+                           ) -> list[dict[str, Any]]:
+    """只抓评论明确引用的笔记；每篇单独断点，正式归档只留精简数据。"""
+    ids = sorted(cvids, key=int)
+    if not ids:
+        return []
+    cached = existing or {}
+    if progress_path.is_file():
+        try:
+            state = json.loads(progress_path.read_text(encoding='utf-8'))
+            if (state.get('version') != 1 or str(state.get('oid')) != str(oid)
+                    or not isinstance(state.get('details'), dict)):
+                raise ValueError('bad note progress')
+        except (ValueError, TypeError, OSError) as exc:
+            raise AppError(f'评论关联笔记断点文件损坏，保留原文件：{progress_path}') from exc
+    else:
+        state = {'version': 1, 'oid': oid, 'details': {}}
+    state['details'] = {str(k): v for k, v in state['details'].items()
+                        if str(k) in cvids and isinstance(v, dict)}
+    for idx, cvid in enumerate(ids, start=1):
+        old = state['details'].get(cvid) or cached.get(cvid)
+        # 暂时不可访问的笔记下次重新归档时仍可再次尝试。
+        if isinstance(old, dict) and old.get('content') is not None:
+            state['details'][cvid] = old
+            continue
+        check_rate_limit()
+        if checkpoint:
+            checkpoint.stage(f'评论关联笔记 {idx}/{len(ids)}（cv{cvid}）')
+        try:
+            detail = http.api('/x/note/publish/info', {'cvid': cvid})
+        except AppError as exc:
+            if 'code=79514' not in str(exc) and 'code=-404' not in str(exc):
+                raise
+            note = {'cvid': cvid, 'title': None, 'content': None,
+                    'unavailable': True}
+        else:
+            if not isinstance(detail, dict):
+                raise AppError(f'视频笔记 cv{cvid} 返回结构异常，已保留断点。')
+            note = _normalize_note(cvid, detail)
+        state['details'][cvid] = note
+        json_atomic(progress_path, state)
+        say(f'  评论关联笔记：{idx}/{len(ids)}（cv{cvid}，'
+            f'{"不可访问" if note.get("unavailable") else "完成"}）。')
+    notes = []
+    for cv in ids:
+        data = state['details'][cv]
+        note = {'cvid': cv, 'title': data.get('title'), 'content': data.get('content')}
+        if data.get('unavailable'):
+            note['unavailable'] = True
+        notes.append(note)
+    return notes
+
+def save_video_comments(http: BiliHttp, folder: Path, meta: dict[str, Any],
+                        checkpoint: TaskState | None = None) -> int:
+    """抓取当前可访问的完整评论区；原子交付一个 JSON，断点保存在隐藏目录。"""
+    oid = str(meta.get('aid') or '')
+    if not oid.isdigit() or not meta.get('bvid'):
+        raise AppError('视频资料缺少 aid/bvid，无法获取评论。')
+    dest, state_path, pages_path = _comment_paths(folder, meta)
+    prior_doc: dict[str, Any] = {}
+    if dest.is_file():
+        try:
+            prior_doc = json.loads(dest.read_text(encoding='utf-8'))
+            if (not isinstance(prior_doc.get('comments'), list)
+                    or not isinstance(prior_doc.get('video_notes'), list)
+                    or 'last_update' not in prior_doc):
+                raise ValueError('评论 JSON 不是第十一版数据格式，请先备份该文件')
+        except (OSError, ValueError, TypeError) as exc:
+            raise AppError(f'现有评论 JSON 无法读取，请先检查/备份：{dest.name}，未覆盖。') from exc
+    if state_path.is_file():
+        try:
+            state = json.loads(state_path.read_text(encoding='utf-8'))
+            if (state.get('version') != 1 or state.get('bvid') != meta['bvid']
+                    or state.get('phase') not in ('main', 'nested')
+                    or not isinstance(state.get('pages_committed'), int)
+                    or state['pages_committed'] < 0
+                    or not isinstance(state.get('root_ids'), list)
+                    or not isinstance(state.get('root_index'), int)
+                    or state['root_index'] < 0
+                    or not isinstance(state.get('child_page'), int)
+                    or state['child_page'] < 1):
+                raise ValueError('invalid progress state')
+            rows = _read_comment_pages(pages_path, state['pages_committed'])
+            # 追加页日志可能比原子进度更新多出一行。只信任已确认的页数。
+            if pages_path.is_file():
+                with pages_path.open('w', encoding='utf-8') as file:
+                    for page in rows:
+                        file.write(json.dumps(page, ensure_ascii=False, separators=(',', ':')) + '\n')
+            say(f'  继续评论分页进度：已保存 {len(rows)} 页。')
+        except (OSError, ValueError, TypeError) as exc:
+            raise AppError(f'评论进度文件损坏，未自动清理或覆盖：{state_path}') from exc
+    else:
+        state = {
+            'version': 1, 'bvid': meta['bvid'],
+            'phase': 'main', 'offset': '', 'pages_committed': 0,
+            'root_ids': [], 'root_index': 0, 'child_page': 1,
+            'started_at': dt.datetime.now(dt.timezone.utc).isoformat(),
+        }
+        json_atomic(state_path, state)
+        if pages_path.exists():
+            pages_path.unlink()  # 孤立日志不算已提交页，不会影响旧的正式 JSON。
+        rows = []
+    known_main = {comment_rpid(r) for p in rows if p['phase'] == 'main'
+                  for r in p['replies'] if isinstance(r, dict)}
+    signer: dict[str, Any] = {}
+    main_page_number = sum(1 for p in rows if p['phase'] == 'main')
+    while state['phase'] == 'main':
+        if main_page_number >= 10000:
+            raise AppError('主评论翻页超过 10000 页，自动停止以防异常循环。')
+        check_rate_limit()
+        if checkpoint:
+            checkpoint.stage(f'评论主楼第 {main_page_number + 1} 页')
+        data = _comment_main_page(http, oid, state['offset'], signer)
+        items = data.get('replies') or []
+        if not isinstance(items, list):
+            raise AppError('评论接口返回的主评论列表不是数组。')
+        pinned_items = data.get('top_replies') or []
+        if isinstance(pinned_items, dict):
+            pinned_items = list(pinned_items.values())
+        if not isinstance(pinned_items, list):
+            pinned_items = []
+        pinned = {comment_rpid(x) for x in pinned_items if isinstance(x, dict)}
+        first = main_page_number == 0
+        page_items = ([r for r in pinned_items if isinstance(r, dict)] if first else []) + [
+            r for r in items if isinstance(r, dict)]
+        newly_seen = {comment_rpid(x) for x in items if isinstance(x, dict)} - known_main
+        end = data['cursor'].get('is_end') is True
+        if items and not newly_seen and not end:
+            raise AppError('主评论接口返回重复整页，防止漏页而停止；进度已保存。')
+        if not items and not end:
+            raise AppError('主评论接口返回空页但未声明结束；进度已保存。')
+        pagination = data['cursor'].get('pagination_reply') or {}
+        next_offset = pagination.get('next_offset') if isinstance(pagination, dict) else None
+        if not end and (not isinstance(next_offset, str) or not next_offset):
+            raise AppError('评论接口缺少下一页游标；为避免漏页已暂停。')
+        _append_comment_page(pages_path, 'main', page_items, pinned_ids=pinned)
+        state['pages_committed'] += 1
+        rows.append({'phase': 'main', 'pinned': sorted(pinned), 'replies': page_items})
+        known_main.update(newly_seen)
+        main_page_number += 1
+        state['offset'] = next_offset or ''
+        if end:
+            roots = {}
+            for page in rows:
+                if page['phase'] != 'main':
+                    continue
+                for reply in page['replies']:
+                    if not isinstance(reply, dict) or not comment_rpid(reply):
+                        continue
+                    if int(reply.get('rcount') or 0) > 0 or reply.get('replies'):
+                        roots[comment_rpid(reply)] = True
+            state['root_ids'] = list(roots)
+            state['phase'] = 'nested'
+        json_atomic(state_path, state)
+        say(f'  主评论：已读取 {len(known_main)} 条，第 {main_page_number} 页。')
+
+    roots = state.get('root_ids') or []
+    while state['root_index'] < len(roots):
+        root_id = roots[state['root_index']]
+        pn = int(state['child_page'])
+        if pn > 10000:
+            raise AppError(f'楼中楼 {root_id} 超过 10000 页，自动停止以防异常循环。')
+        if checkpoint:
+            checkpoint.stage(f'楼中楼 {state["root_index"] + 1}/{len(roots)} 第 {pn} 页')
+        check_rate_limit()
+        data = _comment_child_page(http, oid, root_id, pn)
+        replies = data.get('replies') or []
+        if not isinstance(replies, list):
+            raise AppError('楼中楼接口返回的评论列表不是数组。')
+        page_meta = data.get('page') if isinstance(data.get('page'), dict) else {}
+        count = page_meta.get('count')
+        # 优先使用接口返回的总数完成判定；未返回总数时，读取到空页才结束。
+        try:
+            total = int(count) if count is not None else None
+        except (TypeError, ValueError):
+            total = None
+        if total and pn == 1 and not replies:
+            raise AppError(f'评论 {root_id} 的楼中楼声明有 {total} 条，但第一页为空；保留进度。')
+        prior_nested_ids = {comment_rpid(r)
+                            for page in rows if page['phase'] == 'nested'
+                            for r in page['replies'] if isinstance(r, dict)}
+        if replies and all(comment_rpid(r) in prior_nested_ids for r in replies
+                           if isinstance(r, dict)):
+            raise AppError(f'楼中楼 {root_id} 返回重复页，为避免误判完整已暂停。')
+        _append_comment_page(pages_path, 'nested', [r for r in replies if isinstance(r, dict)])
+        state['pages_committed'] += 1
+        rows.append({'phase': 'nested', 'pinned': [],
+                     'replies': [r for r in replies if isinstance(r, dict)]})
+        if total is not None and pn * 20 >= total:
+            state['root_index'] += 1
+            state['child_page'] = 1
+        elif not replies:
+            state['root_index'] += 1
+            state['child_page'] = 1
+        else:
+            state['child_page'] = pn + 1
+        json_atomic(state_path, state)
+        say(f'  楼中楼：{state["root_index"]}/{len(roots)} 组已完成。')
+
+    # 每一轮重新读取已可访问评论，用 rpid 合并历史记录；历史中已消失的保留。
+    old_by_id = {str(c['rpid']): c for c in prior_doc.get('comments', [])
+                 if isinstance(c, dict) and c.get('rpid')}
+    old_count = len(old_by_id)
+    merged: dict[str, dict[str, Any]] = {}
+    pinned_rpid: str | None = None
+    for page in rows:
+        kind = page['phase']
+        pinned = set(page.get('pinned') or [])
+        for raw in page['replies']:
+            if not isinstance(raw, dict) or not comment_rpid(raw):
+                continue
+            rid = comment_rpid(raw)
+            if kind == 'main' and rid in pinned and pinned_rpid is None:
+                pinned_rpid = rid
+            merged[rid] = normalize_comment(raw, kind=kind)
+    # 第一次枚举到的置顶可能再次出现在普通评论页：依然只保留一条记录。
+    for rid, old in old_by_id.items():
+        if rid not in merged:
+            merged[rid] = old
+
+    # 仅补评论里的笔记正文，绝不获取全视频的公开笔记列表。
+    note_ids = {cv for item in merged.values() for cv in item.get('note_cvids', [])}
+    cached_notes = {str(n['cvid']): n for n in prior_doc.get('video_notes', [])
+                    if isinstance(n, dict) and str(n.get('cvid') or '') in note_ids}
+    note_progress = state_path.with_name(state_path.name.replace('.state.json', '.comment-notes.json'))
+    if checkpoint:
+        checkpoint.stage('补齐评论区嵌入的视频笔记')
+    # 失败就保留页日志及已抓笔记断点，绝不把不完整的新数据写为正式 JSON。
+    notes = _collect_comment_notes(http, oid, note_ids, note_progress, checkpoint, cached_notes)
+    counts = {
+        'total': len(merged),
+        'main': sum(1 for c in merged.values() if c.get('type') == 'main'),
+        'nested': sum(1 for c in merged.values() if c.get('type') == 'nested'),
+        'video_notes': len(notes),
+    }
+    payload = {
+        'bvid': meta['bvid'],
+        'last_update': dt.datetime.now(CHINA_TZ).strftime('%Y-%m-%d %H:%M:%S'),
+        'pinned_rpid': pinned_rpid,
+        'counts': counts,
+        'comments': list(merged.values()),
+        'video_notes': notes,
+    }
+    json_atomic(dest, payload)
+    state_path.unlink(missing_ok=True)
+    pages_path.unlink(missing_ok=True)
+    note_progress.unlink(missing_ok=True)
+    say(f'  已保存评论：{dest.name}（主评论 {counts["main"]} 条，'
+        f'楼中楼 {counts["nested"]} 条，新增 {len(merged) - old_count} 条，'
+        f'评论关联笔记 {counts["video_notes"]} 篇；图片均只保存 URL）')
+    return 1
+
 class Runner:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
@@ -1359,7 +2283,14 @@ class Runner:
                   checkpoint: TaskState | None = None) -> None:
         check_rate_limit()
         say(f'\n[{item_no}] {token}：获取视频资料……')
-        meta = self.http.view(token)
+        try:
+            meta = self.http.view(token)
+        except AppError as exc:
+            if RUNTIME_ANONYMOUS and 'code=-101' in str(exc):
+                # The first request may have turned on anonymous mode itself.
+                meta = self.http.view(token)
+            else:
+                raise
         if not isinstance(meta, dict) or not meta.get('bvid') or not meta.get('title'):
             raise AppError('视频 API 未返回完整的 bvid/title')
         parts = parse_parts(meta)
@@ -1494,10 +2425,39 @@ class Runner:
                                              is_first_part=(ordinal == 0))
                 self.count_extras += count
                 self.count_fails += failed
+        # A video's comment area is shared by all P; archive it only once.
+        if 'comments' in self.includes:
+            if RUNTIME_ANONYMOUS and COOKIE_FILE.is_file():
+                self.count_fails += 1
+                say('  【评论未归档】当前登录凭据已过期，已切换匿名视频下载；'
+                    '评论数据需要有效账号登录。请重新导入 Cookie 后重跑补全。')
+                return
+            try:
+                if checkpoint:
+                    checkpoint.stage('保存评论区数据')
+                count = save_video_comments(self.http, folder, meta, checkpoint=checkpoint)
+                self.count_extras += count
+            except RateLimited:
+                raise
+            except Exception as exc:
+                self.count_fails += 1
+                say(f'  评论/笔记归档有未完成项：{exc}（保留断点，可重新运行补齐）')
+                raise
 
     def _extract(self, url: str) -> dict[str, Any]:
-        with new_ydl({'noplaylist': True}) as ydl:
-            info = ydl.extract_info(url, download=False, process=False)
+        try:
+            with new_ydl({'noplaylist': True}) as ydl:
+                info = ydl.extract_info(url, download=False, process=False)
+        except Exception as exc:
+            check_rate_limit()
+            # Only an explicit authentication failure justifies switching modes.
+            if (COOKIE_FILE.is_file() and not RUNTIME_ANONYMOUS
+                    and re.search(r'(?<!\d)-101(?!\d)', str(exc))):
+                _use_anonymous_download('视频媒体接口返回 -101：登录凭据已失效。')
+                with new_ydl({'noplaylist': True}) as ydl:
+                    info = ydl.extract_info(url, download=False, process=False)
+            else:
+                raise
         if not isinstance(info, dict) or info.get('_type') in ('playlist', 'multi_video'):
             raise AppError('该 P 是非标准多媒体结构，暂不能安全选择单个画质。')
         if not info.get('formats'):
@@ -1517,7 +2477,7 @@ def add_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument('--quality', choices=QUALITY_CHOICES,
                         help='不填则最高可用；highest-strict 要求网站声明的最高档；all 下载全部支持档位')
     parser.add_argument('--include', nargs='+', choices=INCLUDE_CHOICES, default=[],
-                        help='bulletcomm(弹幕XML)、info(资料JSON)、cover(封面)、all')
+                        help='bulletcomm(弹幕XML)、info(资料JSON)、cover(封面)、comments(评论与评论区关联笔记JSON；图片仅保存URL)、all')
     parser.add_argument('--easymode', action='store_true',
                         help='只下载默认最高画质的合并视频，文件名不含ID/画质，不保存其他资料')
     parser.add_argument('--hardmode', action='store_true',
@@ -1535,10 +2495,13 @@ def build_parser() -> argparse.ArgumentParser:
                 '  py bilibili_downloader.py download BV1xx411c7mD\n'
                 '  py bilibili_downloader.py download av170001 --quality 1080p --P 1,3\n'
                 '  py bilibili_downloader.py download-txt ids.txt --include cover info\n'
+                '  py bilibili_downloader.py download BV1xx411c7mD --include comments\n'
                 '  py bilibili_downloader.py download-user 123456 --hardmode\n'
+                '  py bilibili_downloader.py download-list "https://space.bilibili.com/123/lists/456?type=season"\n'
                 '  py bilibili_downloader.py resume\n'
                 '  py bilibili_downloader.py session set cookies.txt\n'
-                '  py bilibili_downloader.py session status\n'))
+                '  py bilibili_downloader.py session status\n'
+                '  py bilibili_downloader.py session verify\n'))
     sub = parser.add_subparsers(dest='command', required=True)
     one = sub.add_parser('download', help='下载单个 AV/BV 视频（自动处理所有分P）')
     one.add_argument('video_id', help='AV/BV号或含该号的 B站视频 URL')
@@ -1549,6 +2512,9 @@ def build_parser() -> argparse.ArgumentParser:
     user = sub.add_parser('download-user', help='下载 UP 主 UID 下可列出的全部投稿')
     user.add_argument('uid', help='数字 UID')
     add_options(user)
+    playlist = sub.add_parser('download-list', help='下载 B站收藏夹 / UP 主合集 / 视频列表（独立文件夹）')
+    playlist.add_argument('url', help='收藏夹、合集、视频列表的完整链接；也支持 ml数字 收藏夹ID')
+    add_options(playlist)
     resume = sub.add_parser('resume', help='从最近一次中断的批量任务断点继续（无需原 TXT）')
     resume.add_argument('task_id', nargs='?', default='latest',
                         help='默认恢复最近一项未完成任务；也可指定任务编号')
@@ -1556,7 +2522,8 @@ def build_parser() -> argparse.ArgumentParser:
     sessions = session.add_subparsers(dest='session_command', required=True)
     setter = sessions.add_parser('set', help='导入 Netscape cookies.txt')
     setter.add_argument('cookiefile', help='原始 cookies.txt 文件路径')
-    sessions.add_parser('status', help='查看 Cookie 是否存在（不输出 Cookie 内容）')
+    sessions.add_parser('status', help='检查本地 Cookie 和 SESSDATA 是否能发送给 API')
+    sessions.add_parser('verify', help='向 B站 API 验证当前 Cookie 是否已登录')
     sessions.add_parser('clear', help='删除保存的 Cookie')
     return parser
 
@@ -1597,13 +2564,17 @@ def main(argv: list[str] | None = None) -> int:
                 session_set(args.cookiefile)
             elif args.session_command == 'status':
                 session_status()
+            elif args.session_command == 'verify':
+                session_verify()
             else:
                 session_clear()
             return 0
         if args.command == 'resume':
+            prepare_download_login()
             task = TaskState.latest(args.task_id)
             return execute_task(task)
         prepare_options(args)
+        prepare_download_login()
         if not has_ffmpeg() and args.type in ('all', 'merged'):
             say('提醒：系统未发现 ffmpeg/ffprobe。DASH 音视频合并将无法完成。')
         if args.command == 'download':
@@ -1657,6 +2628,26 @@ def main(argv: list[str] | None = None) -> int:
                 task = TaskState.create(args.command, uid, args, ids, folder,
                                         f'UP 主：{card["name"]}[{uid}]（{len(ids)} 条）')
                 say(f'找到 {len(ids)} 条不重复投稿，保存目录：{folder}')
+        elif args.command == 'download-list':
+            ref = parse_playlist_ref(args.url)
+            # Canonical identity means old/new page styles share one checkpoint.
+            target = ref.key
+            task = TaskState.existing(args.command, target, args) if ref.kind != 'auto' else None
+            if task is None:
+                http = BiliHttp()
+                say(f'读取 B站列表：{args.url}')
+                ref, title, ids, skipped = list_playlist_videos(http, ref)
+                if not ids:
+                    raise AppError('此列表没有可访问的视频条目，未创建空下载任务。')
+                target = ref.key
+                # Auto links may resolve to a previous named task.
+                task = TaskState.existing(args.command, target, args)
+                if task is None:
+                    folder = playlist_folder(ref, title)
+                    save_playlist_manifest(folder, ref, title, ids, skipped)
+                    task = TaskState.create(args.command, target, args, ids, folder,
+                                            f'{title}（{len(ids)} 条）')
+                    say(f'保存到独立列表目录：{folder}')
         else:
             raise AppError('不支持的任务类型')
         return execute_task(task)
